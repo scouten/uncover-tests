@@ -46,6 +46,118 @@ TEST_MOD_PATTERN = re.compile(r"^\s*#\[cfg\s*\(\s*test\s*\)\s*\]")
 # declarations stayed in the coverage report.
 MOD_DEF_PATTERN = re.compile(r"^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+tests\s*\{")
 
+# A char literal: one character or one escape sequence between single quotes.
+# A `'` that does not start one begins a lifetime or a loop label (`'a`,
+# `'static`, `'outer:`), which needs no skipping.
+CHAR_LITERAL_PATTERN = re.compile(
+    r"'(?:\\(?:x[0-9A-Fa-f]{2}|u\{[0-9A-Fa-f_]{1,8}\}|.)|[^\\'\n])'"
+)
+
+# The start of a raw string literal: `r`, `br` or `cr`, any number of `#`,
+# then `"`. A raw identifier (`r#match`) has no `"` after its `#`.
+RAW_STRING_START_PATTERN = re.compile(r'[bc]?r(#*)"')
+
+
+def is_ident_char(c: str) -> bool:
+    return c.isalnum() or c == "_"
+
+
+def find_block_end(lines, start):
+    """Return the index just past the line holding the `}` that closes a block.
+
+    The block's opening `{` ends the line before `lines[start]`. Braces inside
+    comments, string literals (raw ones included) and char literals do not
+    count: a lone `}` in one of them would otherwise end the block early, and
+    a lone `{` would carry it past its real end. Returns `len(lines)` if the
+    block never closes.
+    """
+    depth = 1
+
+    # The literal or comment the scan is inside, carried from line to line:
+    # None, "block" (with `comment_depth`, since block comments nest), "str",
+    # or "raw" (with `raw_end`, the `"` and `#`s that close it).
+    mode = None
+    comment_depth = 0
+    raw_end = ""
+
+    for k in range(start, len(lines)):
+        line = lines[k]
+        n = len(line)
+        i = 0
+        while i < n:
+            if mode == "block":
+                if line.startswith("*/", i):
+                    comment_depth -= 1
+                    if comment_depth == 0:
+                        mode = None
+                    i += 2
+                elif line.startswith("/*", i):
+                    comment_depth += 1
+                    i += 2
+                else:
+                    i += 1
+                continue
+
+            if mode == "str":
+                if line[i] == "\\":
+                    i += 2
+                elif line[i] == '"':
+                    mode = None
+                    i += 1
+                else:
+                    i += 1
+                continue
+
+            if mode == "raw":
+                if line.startswith(raw_end, i):
+                    mode = None
+                    i += len(raw_end)
+                else:
+                    i += 1
+                continue
+
+            c = line[i]
+            prev = line[i - 1] if i > 0 else ""
+
+            if line.startswith("//", i):
+                break
+
+            if line.startswith("/*", i):
+                mode = "block"
+                comment_depth = 1
+                i += 2
+                continue
+
+            if c in "rbc" and not is_ident_char(prev):
+                m = RAW_STRING_START_PATTERN.match(line, i)
+                if m:
+                    mode = "raw"
+                    raw_end = '"' + m.group(1)
+                    i = m.end()
+                    continue
+
+            if c == '"':
+                mode = "str"
+                i += 1
+                continue
+
+            if c == "'":
+                m = CHAR_LITERAL_PATTERN.match(line, i)
+                i = m.end() if m else i + 1
+                continue
+
+            if c == "{":
+                depth += 1
+            elif c == "}":
+                depth -= 1
+                if depth == 0:
+                    return k + 1
+
+            i += 1
+
+    return len(lines)
+
+
 def normalize_path(p: str) -> str:
     """Normalize LCOV and filesystem paths for consistent matching."""
 
@@ -101,12 +213,7 @@ def find_test_module_ranges():
                         for j in range(i + 1, min(i + 6, len(lines))):
                             if MOD_DEF_PATTERN.match(lines[j]):
                                 start = j + 1
-                                depth = 1
-                                k = start
-                                while k < len(lines) and depth > 0:
-                                    depth += lines[k].count("{")
-                                    depth -= lines[k].count("}")
-                                    k += 1
+                                k = find_block_end(lines, start)
                                 end = k
                                 ranges.append((start + 1, end))
                                 i = k
