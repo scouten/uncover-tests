@@ -29,6 +29,28 @@ mod tests {
 """
 
 
+# Issue #4: a lone `}` in a comment ended the test module early, leaving the
+# helper below it in the coverage report.
+RUST_FILE_WITH_BRACE_IN_COMMENT = """\
+pub fn add(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    // A lone `}` in a comment.
+    fn helper() -> u32 {
+        super::add(1, 2)
+    }
+
+    #[test]
+    fn uses_helper() {
+        assert_eq!(helper(), 3);
+    }
+}
+"""
+
+
 RUST_FILE_WITH_PUB_CRATE_TEST_MOD = """\
 pub fn covered() -> u32 {
     42
@@ -176,6 +198,51 @@ class FindTestModuleRangesTests(unittest.TestCase):
         self.assertFalse(filter_lcov.in_test_module("/src/response.rs", 2, ranges))
 
 
+class FindBlockEndTests(unittest.TestCase):
+    # Regression tests for issue #4: braces inside comments and literals must
+    # not count toward a block's depth.
+
+    def end_of(self, body):
+        """Scan `body`, the lines after a block's opening `{`."""
+        lines = body.splitlines(keepends=True)
+        return filter_lcov.find_block_end(lines, 0), len(lines)
+
+    def assert_closes_on_last_line(self, body):
+        end, line_count = self.end_of(body)
+        self.assertEqual(end, line_count, body)
+
+    def test_counts_real_nested_blocks(self):
+        self.assertEqual(self.end_of("fn a() {\n}\n}\nfn b() {}\n"), (3, 4))
+
+    def test_ignores_braces_in_line_comments(self):
+        self.assert_closes_on_last_line("// }\n// {\nx(); // }}\n}\n")
+
+    def test_ignores_braces_in_block_comments(self):
+        self.assert_closes_on_last_line("/* } */\n/* {\n } /* nested } */ }\n*/\n}\n")
+
+    def test_ignores_braces_in_strings(self):
+        self.assert_closes_on_last_line('let a = "}";\nlet b = "\\"}";\nlet c = "{\n}";\n}\n')
+
+    def test_ignores_braces_in_raw_and_byte_strings(self):
+        self.assert_closes_on_last_line(
+            'let a = r#"say "}" "#;\nlet b = br"}";\nlet c = r##"\n"# }"##;\nlet d = b"{";\n}\n'
+        )
+
+    def test_a_raw_identifier_does_not_start_a_raw_string(self):
+        self.assert_closes_on_last_line('let r#type = "}";\n}\n')
+
+    def test_ignores_braces_in_char_literals(self):
+        self.assert_closes_on_last_line("let a = '}';\nlet b = b'{';\nlet c = '\\'';\nlet d = '\\u{7d}';\n}\n")
+
+    def test_lifetimes_and_labels_are_not_char_literals(self):
+        self.assert_closes_on_last_line(
+            "fn f<'a>(x: &'a str) -> &'a str {\n    x\n}\n'outer: loop {\n    break 'outer;\n}\n}\n"
+        )
+
+    def test_an_unclosed_block_runs_to_the_end(self):
+        self.assertEqual(self.end_of("// }\nfn a() {\n"), (2, 2))
+
+
 class FilterLcovTests(unittest.TestCase):
     def filter(self, lcov_text, test_funcs=None, test_mod_ranges=None):
         outfile = io.StringIO()
@@ -269,6 +336,45 @@ class FilterLcovTests(unittest.TestCase):
 
         self.assertEqual(excluded_fns, 4)
         self.assertEqual(excluded_lines, 3)
+
+    def test_brace_in_comment_does_not_end_the_test_module(self):
+        # Regression test for issue #4, end to end: the helper after a comment
+        # holding a lone `}` is still inside the test module, so its records
+        # are stripped.
+        with tempfile.TemporaryDirectory() as root:
+            src = os.path.join(root, "crate", "src")
+            os.makedirs(src)
+            rs_path = os.path.join(src, "lib.rs")
+            with open(rs_path, "w", encoding="utf-8") as f:
+                f.write(RUST_FILE_WITH_BRACE_IN_COMMENT)
+
+            with mock.patch.object(filter_lcov, "SRC_DIRS", [src]):
+                test_funcs = filter_lcov.find_test_functions()
+                ranges = filter_lcov.find_test_module_ranges()
+
+            lcov = (
+                f"SF:{rs_path}\n"
+                "FN:8,helper\n"
+                "FNDA:1,helper\n"
+                "DA:1,1\n"
+                "DA:2,1\n"
+                "DA:8,1\n"
+                "DA:9,1\n"
+                "DA:10,1\n"
+                "end_of_record\n"
+            )
+
+        self.assertEqual(ranges, {"/src/lib.rs": [(7, 16)]})
+
+        output, _ = self.filter(lcov, test_funcs=test_funcs, test_mod_ranges=ranges)
+
+        self.assertIn("DA:1,1\n", output)
+        self.assertIn("DA:2,1\n", output)
+        self.assertNotIn("helper", output)
+        self.assertNotIn("DA:8,1\n", output)
+        self.assertNotIn("DA:9,1\n", output)
+        self.assertNotIn("DA:10,1\n", output)
+
 
 
 if __name__ == "__main__":
