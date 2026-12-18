@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## Unreleased
 
+## [1.1.3](https://github.com/scouten/uncover-tests/compare/v1.1.2...v1.1.3)
+_18 December 2026_
+
 ## Fixed
 
 * Ignore braces inside comments, string literals and char literals when finding the end of a test module, so a lone `}` (or `{`) in one no longer ends the module early (or carries it past its real end) ([#4](https://github.com/scouten/uncover-tests/issues/4))
